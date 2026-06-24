@@ -92,20 +92,17 @@ export const useAuthStore = defineStore('auth', () => {
       clearPersistedUser()
     }
 
-    initUsage()
+    await initUsage()
   }
 
-  function initUsage() {
-    const storedUsage = localStorage.getItem('daily_usage')
-    if (storedUsage) {
-      const parsed = JSON.parse(storedUsage)
-      if (parsed.date === new Date().toDateString()) {
-        dailyUsage.value = parsed
-      } else {
-        dailyUsage.value = { count: 0, date: new Date().toDateString() }
-        localStorage.setItem('daily_usage', JSON.stringify(dailyUsage.value))
-      }
+  async function initUsage() {
+    try {
+      const data = await apiClient<{ success: boolean; used: number }>('/ai/usage/today')
+      dailyUsage.value = { count: data.used, date: new Date().toDateString() }
+    } catch {
+      dailyUsage.value = { count: 0, date: new Date().toDateString() }
     }
+    localStorage.removeItem('daily_usage')
   }
 
   const login = async (email: string, password: string) => {
@@ -178,7 +175,6 @@ export const useAuthStore = defineStore('auth', () => {
 
   const incrementUsage = () => {
     dailyUsage.value.count++
-    localStorage.setItem('daily_usage', JSON.stringify(dailyUsage.value))
   }
 
   const logout = () => {

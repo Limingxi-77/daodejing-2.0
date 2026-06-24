@@ -258,6 +258,7 @@
 </template>
 
 <script setup lang="ts">
+let __tts_currentAudio: HTMLAudioElement | null = null
 import { ref, computed, onMounted, watch } from 'vue'
 import { useTTS } from '@/composables/useTTS'
 import { DeepSeekService, defaultDeepSeekConfig } from '@/services/deepseekService'
@@ -435,14 +436,14 @@ const playAudio = async () => {
 
   try {
     // 停止旧音频
-    const oldAudio = (window as any).currentAudio
+    const oldAudio = __tts_currentAudio
     if (oldAudio) {
       oldAudio.pause()
       oldAudio.src = ''
     }
 
     const audio = new Audio(audioUrl.value)
-    ;(window as any).currentAudio = audio
+    ;__tts_currentAudio = audio
 
     audio.addEventListener('loadedmetadata', () => {
       duration.value = audio.duration
@@ -482,7 +483,7 @@ const stopGeneration = () => {
 }
 
 const togglePlay = () => {
-  const audio = (window as any).currentAudio
+  const audio = __tts_currentAudio
   if (!audio) {
     // 如果没有音频实例，创建并播放
     playAudio()
@@ -497,7 +498,7 @@ const togglePlay = () => {
 }
 
 const stopPlay = () => {
-  const audio = (window as any).currentAudio
+  const audio = __tts_currentAudio
   if (audio) {
     audio.pause()
     audio.currentTime = 0
@@ -508,7 +509,7 @@ const stopPlay = () => {
 }
 
 const seekAudio = () => {
-  const audio = (window as any).currentAudio
+  const audio = __tts_currentAudio
   if (audio) {
     audio.currentTime = currentTime.value
   }

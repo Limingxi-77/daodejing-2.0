@@ -193,6 +193,9 @@ function assertProductionSafety() {
   if (!process.env.CORS_ORIGIN) {
     throw new Error('生产环境必须配置 CORS_ORIGIN')
   }
+  if (process.env.CORS_ORIGIN === '*') {
+    throw new Error('生产环境 CORS_ORIGIN 不能使用通配符 *，请配置具体域名')
+  }
 
   if (SECURITY_CONFIG.securityStateDriver === 'memory') {
     console.warn('生产环境当前使用内存安全状态；多实例部署建议设置 SECURITY_STATE_DRIVER=mysql 或接入网关/Redis 限流')
@@ -477,6 +480,20 @@ function logServiceCall({ type, req, provider, model, status, durationMs, tokens
   })
 }
 
+function logRouteError({ req, error, action, extra = {} }) {
+  const payload = {
+    level: 'error',
+    requestId: req.requestId || null,
+    userId: req.user?.id || null,
+    action,
+    error: error?.message || String(error),
+    stack: error?.stack ? error.stack.split('\n').slice(0, 4).join(' | ') : null,
+    extra,
+    timestamp: new Date().toISOString()
+  }
+  console.error(JSON.stringify(payload))
+}
+
 const AI_PROVIDERS = {
   deepseek: {
     baseUrl: process.env.DEEPSEEK_BASE_URL || 'https://api.deepseek.com/v1/chat/completions',
@@ -553,7 +570,7 @@ const dbConfig = {
   database: process.env.MYSQL_DATABASE || process.env.VITE_MYSQL_DATABASE || 'daodejing_platform',
   charset: 'utf8mb4',
   waitForConnections: true,
-  connectionLimit: 10,
+  connectionLimit: parsePositiveInt(process.env.MYSQL_CONNECTION_LIMIT, 10),
   queueLimit: 0
 }
 
@@ -677,7 +694,7 @@ function requirePermission(permissionCode) {
 
       next()
     } catch (error) {
-      console.error('权限校验失败:', error)
+      logRouteError({ req, error: error, action: '权限校验失败' })
       res.status(500).json({ success: false, message: '权限校验失败' })
     }
   }
@@ -761,7 +778,7 @@ async function emitAlert({ level = 'error', type, message, metadata = {} }) {
       console.error(`告警 Webhook 推送失败: ${response.status}`)
     }
   } catch (error) {
-    console.error('告警 Webhook 推送异常:', error)
+    logRouteError({ req, error: error, action: '告警 Webhook 推送异常' })
   }
 }
 
@@ -784,6 +801,9 @@ async function autoDowngradeExpired(conn, row) {
   row.subscription_expiry = null
   return row
 }
+
+const SAFE_USER_COLUMNS = 'id, username, email, display_name, avatar_url, pending_avatar_url, avatar_status, avatar_submitted_at, avatar_reviewed_at, avatar_reject_reason, plain_password, password_hash, subscription_tier, subscription_expiry, email_verified, is_active, created_at, last_login, bio, website, location, theme, font_size'
+const SAFE_USER_COLUMNS_NO_HASH = 'id, username, email, display_name, avatar_url, pending_avatar_url, avatar_status, avatar_submitted_at, avatar_reviewed_at, avatar_reject_reason, plain_password, subscription_tier, subscription_expiry, email_verified, is_active, created_at, last_login, bio, website, location, theme, font_size'
 
 function formatUser(row) {
   // Auto-downgrade if expired before formatting
@@ -1773,7 +1793,7 @@ app.post('/api/auth/register', async (req, res) => {
 
     res.status(201).json({ success: true, token, user: { ...user, created_at: new Date().toISOString() } })
   } catch (error) {
-    console.error('注册失败:', error)
+    logRouteError({ req, error, action: '注册失败' })
     res.status(500).json({ success: false, message: '注册失败' })
   }
 })
@@ -1824,14 +1844,14 @@ app.post('/api/auth/login', async (req, res) => {
 
     res.status(200).json({ success: true, token, user: formatted })
   } catch (error) {
-    console.error('登录失败:', error)
+    logRouteError({ req, error, action: '登录失败' })
     res.status(500).json({ success: false, message: '登录失败' })
   }
 })
 
 app.get('/api/auth/me', authMiddleware, async (req, res) => {
   try {
-    const [users] = await pool.execute('SELECT * FROM users WHERE id = ?', [req.user.id])
+    const [users] = await pool.execute(`SELECT ${SAFE_USER_COLUMNS} FROM users WHERE id = ?`, [req.user.id])
 
     if (users.length === 0) {
       return res.status(404).json({ success: false, message: '用户不存在' })
@@ -1842,7 +1862,7 @@ app.get('/api/auth/me', authMiddleware, async (req, res) => {
 
     res.status(200).json({ success: true, user: formatUser(user) })
   } catch (error) {
-    console.error('获取用户信息失败:', error)
+    logRouteError({ req, error: error, action: '获取用户信息失败' })
     res.status(500).json({ success: false, message: '获取用户信息失败' })
   }
 })
@@ -1859,7 +1879,7 @@ app.post('/api/user/avatar', authMiddleware, async (req, res) => {
     await fs.writeFile(filePath, parsed.buffer)
 
     const pendingUrl = `/uploads/avatars/pending/${fileBase}`
-    const [beforeRows] = await pool.execute('SELECT * FROM users WHERE id = ?', [req.user.id])
+    const [beforeRows] = await pool.execute(`SELECT ${SAFE_USER_COLUMNS} FROM users WHERE id = ?`, [req.user.id])
     if (beforeRows.length === 0) {
       return res.status(404).json({ success: false, message: '用户不存在' })
     }
@@ -1874,7 +1894,7 @@ app.post('/api/user/avatar', authMiddleware, async (req, res) => {
        WHERE id = ?`,
       [pendingUrl, req.user.id]
     )
-    const [updatedRows] = await pool.execute('SELECT * FROM users WHERE id = ?', [req.user.id])
+    const [updatedRows] = await pool.execute(`SELECT ${SAFE_USER_COLUMNS} FROM users WHERE id = ?`, [req.user.id])
     await auditLog(req, 'user.avatar.submit', 'user', req.user.id, formatUser(beforeRows[0]), {
       ...formatUser(updatedRows[0]),
       fileName: fileName || null,
@@ -1884,7 +1904,7 @@ app.post('/api/user/avatar', authMiddleware, async (req, res) => {
 
     res.json({ success: true, user: formatUser(updatedRows[0]) })
   } catch (error) {
-    console.error('上传头像失败:', error)
+    logRouteError({ req, error: error, action: '上传头像失败' })
     res.status(400).json({ success: false, message: error.message || '上传头像失败' })
   }
 })
@@ -1938,7 +1958,7 @@ async function createSubscriptionOrderForUser(req, res) {
       message: '订单已提交，请等待后台确认后开通会员'
     })
   } catch (error) {
-    console.error('创建会员订单失败:', error)
+    logRouteError({ req, error: error, action: '创建会员订单失败' })
     res.status(500).json({ success: false, message: '创建会员订单失败' })
   }
 }
@@ -1954,7 +1974,7 @@ app.get('/api/subscription/orders', authMiddleware, async (req, res) => {
     )
     res.json({ success: true, data: rows.map(formatSubscriptionOrder) })
   } catch (error) {
-    console.error('获取会员订单失败:', error)
+    logRouteError({ req, error: error, action: '获取会员订单失败' })
     res.status(500).json({ success: false, message: '获取会员订单失败' })
   }
 })
@@ -2001,7 +2021,7 @@ app.get('/api/admin/subscription-orders', adminAuthMiddleware, requirePermission
       pagination: { page, pageSize, total: countRows[0].total }
     })
   } catch (error) {
-    console.error('后台获取会员订单失败:', error)
+    logRouteError({ req, error: error, action: '后台获取会员订单失败' })
     res.status(500).json({ success: false, message: '后台获取会员订单失败' })
   }
 })
@@ -2033,7 +2053,7 @@ app.patch('/api/admin/subscription-orders/:id', adminAuthMiddleware, requirePerm
     }
 
     if (nextStatus === 'paid') {
-      const [users] = await conn.execute('SELECT * FROM users WHERE id = ? FOR UPDATE', [order.user_id])
+      const [users] = await conn.execute(`SELECT ${SAFE_USER_COLUMNS_NO_HASH} FROM users WHERE id = ? FOR UPDATE`, [order.user_id])
       if (users.length === 0) {
         await conn.rollback()
         return res.status(404).json({ success: false, message: '订单用户不存在' })
@@ -2090,12 +2110,45 @@ app.patch('/api/admin/subscription-orders/:id', adminAuthMiddleware, requirePerm
     res.json({ success: true, order: formatSubscriptionOrder(updatedRows[0]) })
   } catch (error) {
     try { await conn.rollback() } catch {}
-    console.error('处理会员订单失败:', error)
+    logRouteError({ req, error: error, action: '处理会员订单失败' })
     res.status(500).json({ success: false, message: '处理会员订单失败' })
   } finally {
     conn.release()
   }
 })
+
+
+// ── 每日 AI 使用量服务端校验 ──────────────────────────────────────────
+const TIER_DAILY_LIMITS = { free: 5, pro: 50, master: 500, team: 500 }
+
+async function getTodayUsageCount(userId) {
+  const [rows] = await pool.execute(
+    "SELECT COUNT(*) AS cnt FROM ai_usage_logs WHERE user_id = ? AND DATE(created_at) = CURDATE()",
+    [userId]
+  )
+  return rows[0]?.cnt || 0
+}
+
+async function checkDailyAILimit(req, res, next) {
+  try {
+    const tier = req.user?.subscription_tier || 'free'
+    const limit = TIER_DAILY_LIMITS[tier] ?? TIER_DAILY_LIMITS.free
+    const used = await getTodayUsageCount(req.user.id)
+    if (used >= limit) {
+      return res.status(429).json({
+        success: false,
+        code: 'DAILY_LIMIT_EXCEEDED',
+        message: '今日 AI 对话次数已用完，请明天再试或升级会员',
+        used,
+        limit
+      })
+    }
+    req._aiUsageToday = used
+    next()
+  } catch (err) {
+    next(err)
+  }
+}
 
 app.post('/api/ai/chat', authMiddleware, async (req, res) => {
   const startedAt = Date.now()
@@ -2106,6 +2159,9 @@ app.post('/api/ai/chat', authMiddleware, async (req, res) => {
     if (!Array.isArray(messages) || messages.length === 0) {
       return res.status(400).json({ success: false, message: 'messages 不能为空' })
     }
+
+    await checkDailyAILimit(req, res, () => {})
+    if (res.writableEnded) return
 
     const provider = await resolveAIProvider(providerName)
     providerForLog = provider.name
@@ -2203,7 +2259,7 @@ app.post('/api/ai/chat', authMiddleware, async (req, res) => {
       durationMs: Date.now() - startedAt,
       error: error.message
     })
-    console.error('AI 代理调用失败:', error)
+    logRouteError({ req, error, action: 'AI 代理调用失败' })
     res.status(502).json({ success: false, message: error.message || 'AI 代理调用失败' })
   }
 })
@@ -2216,15 +2272,40 @@ app.post('/api/ai/chat/stream', authMiddleware, async (req, res) => {
   let heartbeatTimer = null
   let mockTimer = null
   let streamClosed = false
+  let idleTimer = null
+  let maxTimer = null
+
+  const clearTimers = () => {
+    if (idleTimer) { clearTimeout(idleTimer); idleTimer = null }
+    if (maxTimer)  { clearTimeout(maxTimer);  maxTimer  = null }
+  }
 
   const closeStream = () => {
     if (streamClosed) return
     streamClosed = true
+    clearTimers()
     if (heartbeatTimer) clearInterval(heartbeatTimer)
     if (mockTimer) clearTimeout(mockTimer)
     upstreamAbort.abort()
     try { res.end() } catch { /* socket already closed */ }
   }
+
+  const resetIdleTimer = () => {
+    if (idleTimer) clearTimeout(idleTimer)
+    idleTimer = setTimeout(() => {
+      if (!streamClosed) {
+        console.error(JSON.stringify({ level: 'warn', action: 'ai_stream_idle_timeout', requestId: req.requestId, userId: req.user?.id }))
+        closeStream()
+      }
+    }, 45000)
+  }
+
+  maxTimer = setTimeout(() => {
+    if (!streamClosed) {
+      console.error(JSON.stringify({ level: 'warn', action: 'ai_stream_max_timeout', requestId: req.requestId, userId: req.user?.id }))
+      closeStream()
+    }
+  }, 300000)
 
   req.on('close', () => {
     if (!res.writableEnded) {
@@ -2237,6 +2318,9 @@ app.post('/api/ai/chat/stream', authMiddleware, async (req, res) => {
     if (!Array.isArray(messages) || messages.length === 0) {
       return res.status(400).json({ success: false, message: 'messages 不能为空' })
     }
+
+    await checkDailyAILimit(req, res, () => {})
+    if (res.writableEnded) return
 
     const provider = await resolveAIProvider(providerName)
     providerForLog = provider.name
@@ -2404,7 +2488,7 @@ app.post('/api/ai/chat/stream', authMiddleware, async (req, res) => {
       durationMs: Date.now() - startedAt,
       error: error.message
     })
-    console.error('AI 流式代理调用失败:', error)
+    logRouteError({ req, error, action: 'AI 流式代理调用失败' })
     if (!res.headersSent) {
       res.status(502).json({ success: false, message: error.message || 'AI 流式代理调用失败' })
     } else if (!streamClosed) {
@@ -2522,6 +2606,9 @@ app.post('/api/ai/council', authMiddleware, async (req, res) => {
       return res.status(400).json({ success: false, message: validation.message })
     }
     const trimmedQuestion = validation.value
+
+    await checkDailyAILimit(req, res, () => {})
+    if (res.writableEnded) return
     const debateMode = mode === 'debate'
 
     const provider = await resolveAIProvider(providerName)
@@ -2663,7 +2750,7 @@ app.post('/api/ai/council', authMiddleware, async (req, res) => {
       durationMs: Date.now() - startedAt,
       error: error.message
     })
-    console.error('AI 议事调用失败:', error)
+    logRouteError({ req, error, action: 'AI 议事调用失败' })
     res.status(502).json({ success: false, message: error.message || 'AI 议事调用失败' })
   }
 })
@@ -2676,6 +2763,9 @@ app.post('/api/ai/divination', authMiddleware, async (req, res) => {
     const { provider: providerName = 'deepseek', model, reroll = false } = req.body || {}
     const userId = req.user.id
     const dateKey = getDateKey()
+
+    await checkDailyAILimit(req, res, () => {})
+    if (res.writableEnded) return
     const salt = reroll ? `reroll:${Date.now()}:${randomUUID().slice(0, 8)}` : null
     const chapter = pickChapterDeterministic(userId, dateKey, salt)
     const chapterText = getChapterText(chapter) || { content: '', modern: '' }
@@ -2802,8 +2892,20 @@ app.post('/api/ai/divination', authMiddleware, async (req, res) => {
       durationMs: Date.now() - startedAt,
       error: error.message
     })
-    console.error('AI 道签调用失败:', error)
+    logRouteError({ req, error: error, action: 'AI 道签调用失败' })
     res.status(502).json({ success: false, message: error.message || 'AI 道签调用失败' })
+  }
+})
+
+app.get('/api/ai/usage/today', authMiddleware, async (req, res) => {
+  try {
+    const tier = req.user.subscription_tier || 'free'
+    const limit = TIER_DAILY_LIMITS[tier] ?? TIER_DAILY_LIMITS.free
+    const used = await getTodayUsageCount(req.user.id)
+    res.json({ success: true, used, limit, tier })
+  } catch (error) {
+    logRouteError(req, 'ai.usage.today', error)
+    res.status(500).json({ success: false, message: '获取使用量失败' })
   }
 })
 
@@ -2836,7 +2938,7 @@ app.get('/api/user/value-report', authMiddleware, async (req, res) => {
     const report = formatValueReport({ monthRow, lifetimeRow, learnedChapters })
     res.json({ success: true, ...report, generatedAt: new Date().toISOString() })
   } catch (error) {
-    console.error('获取价值报告失败:', error)
+    logRouteError({ req, error: error, action: '获取价值报告失败' })
     res.status(500).json({ success: false, message: error.message || '获取价值报告失败' })
   }
 })
@@ -2868,7 +2970,7 @@ app.post('/api/leads', async (req, res) => {
       message: '已收到您的需求,我们会在 24 小时内联系您'
     })
   } catch (error) {
-    console.error('提交销售线索失败:', error)
+    logRouteError({ req, error: error, action: '提交销售线索失败' })
     res.status(500).json({ success: false, message: error.message || '提交失败,请稍后再试' })
   }
 })
@@ -2908,7 +3010,7 @@ app.get('/api/admin/leads', adminAuthMiddleware, async (req, res) => {
       }
     })
   } catch (error) {
-    console.error('获取销售线索列表失败:', error)
+    logRouteError({ req, error: error, action: '获取销售线索列表失败' })
     res.status(500).json({ success: false, message: error.message || '获取失败' })
   }
 })
@@ -2937,7 +3039,7 @@ app.patch('/api/admin/leads/:id', adminAuthMiddleware, async (req, res) => {
     }
     res.json({ success: true })
   } catch (error) {
-    console.error('更新销售线索状态失败:', error)
+    logRouteError({ req, error: error, action: '更新销售线索状态失败' })
     res.status(500).json({ success: false, message: error.message || '更新失败' })
   }
 })
@@ -3029,9 +3131,9 @@ app.post('/api/tts/synthesize', authMiddleware, async (req, res) => {
     // 保存到文件，返回 URL
     const fileName = `tts_${Date.now()}_${randomUUID().slice(0, 8)}.mp3`
     const uploadDir = path.join(__dirname, '..', 'uploads', 'tts')
-    if (!fsSync.existsSync(uploadDir)) fsSync.mkdirSync(uploadDir, { recursive: true })
+    await fs.mkdir(uploadDir, { recursive: true })
     const filePath = path.join(uploadDir, fileName)
-    fsSync.writeFileSync(filePath, audioBuffer)
+    await fs.writeFile(filePath, audioBuffer)
 
     logServiceCall({
       type: 'tts_call',
@@ -3069,7 +3171,7 @@ app.post('/api/tts/synthesize', authMiddleware, async (req, res) => {
       durationMs: Date.now() - startedAt,
       error: error.message
     })
-    console.error('MiMo TTS 调用失败:', error)
+    logRouteError({ req, error, action: 'TTS 调用失败', extra: { provider: 'mimo' } })
     res.status(502).json({ success: false, message: error.message || 'TTS 调用失败' })
   }
 })
@@ -3154,7 +3256,7 @@ app.post('/api/art/generate', authMiddleware, async (req, res) => {
     res.json({ success: true, imageUrl: localUrl })
   } catch (error) {
     logServiceCall({ type: 'art_generate', req, provider: 'dashscope', model: ART_CONFIG.model, status: 'failed', durationMs: Date.now() - startedAt, error: error.message })
-    console.error('AI 画作生成失败:', error)
+    logRouteError({ req, error, action: 'AI 画作生成失败', extra: { provider: 'dashscope' } })
     res.status(502).json({ success: false, message: error.message || 'AI 画作生成失败' })
   }
 })
@@ -3203,7 +3305,7 @@ app.put('/api/admin/art-config', adminAuthMiddleware, async (req, res) => {
       }
     })
   } catch (error) {
-    console.error('保存画作配置失败:', error)
+    logRouteError({ req, error: error, action: '保存画作配置失败' })
     res.status(500).json({ success: false, message: '保存配置失败' })
   }
 })
@@ -3243,7 +3345,7 @@ app.put('/api/admin/tts-config', adminAuthMiddleware, async (req, res) => {
       }
     })
   } catch (error) {
-    console.error('保存 TTS 配置失败:', error)
+    logRouteError({ req, error: error, action: '保存 TTS 配置失败' })
     res.status(500).json({ success: false, message: '保存配置失败' })
   }
 })
@@ -3262,7 +3364,7 @@ app.post('/api/conversations', authMiddleware, async (req, res) => {
     const [rows] = await pool.execute('SELECT * FROM conversations WHERE id = ? AND user_id = ?', [id, req.user.id])
     res.status(201).json(formatConversation(rows[0]))
   } catch (error) {
-    console.error('创建会话失败:', error)
+    logRouteError({ req, error: error, action: '创建会话失败' })
     res.status(500).json({ success: false, message: '创建会话失败' })
   }
 })
@@ -3275,7 +3377,7 @@ app.get('/api/conversations', authMiddleware, async (req, res) => {
     )
     res.json(rows.map(formatConversation))
   } catch (error) {
-    console.error('加载会话失败:', error)
+    logRouteError({ req, error: error, action: '加载会话失败' })
     res.status(500).json({ success: false, message: '加载会话失败' })
   }
 })
@@ -3284,24 +3386,34 @@ app.get('/api/conversations/search', authMiddleware, async (req, res) => {
   try {
     const keyword = String(req.query.q || '').trim().toLowerCase()
     const persona = String(req.query.persona || '').trim()
+
+    const conditions = ['user_id = ?']
+    const params = [req.user.id]
+    if (persona) {
+      conditions.push('messages LIKE ?')
+      params.push('%"persona":"' + persona + '"%')
+    }
+    if (keyword) {
+      conditions.push('title LIKE ?')
+      params.push('%' + keyword + '%')
+    }
+    const where = conditions.length ? 'WHERE ' + conditions.join(' AND ') : ''
     const [rows] = await pool.execute(
-      'SELECT * FROM conversations WHERE user_id = ? ORDER BY updated_at DESC',
-      [req.user.id]
+      'SELECT * FROM conversations ' + where + ' ORDER BY updated_at DESC',
+      params
     )
 
-    const results = rows
-      .map(formatConversation)
-      .filter(conversation => {
-        const matchesPersona = !persona || conversation.persona === persona
-        const matchesKeyword = !keyword ||
-          conversation.title.toLowerCase().includes(keyword) ||
-          conversation.messages.some(message => String(message.content || '').toLowerCase().includes(keyword))
-        return matchesPersona && matchesKeyword
-      })
+    const results = rows.map(formatConversation).filter(conversation => {
+      if (!keyword) return true
+      // title already filtered in SQL; only check message content in-memory
+      return conversation.messages.some(message =>
+        String(message.content || '').toLowerCase().includes(keyword)
+      )
+    })
 
     res.json(results)
   } catch (error) {
-    console.error('搜索会话失败:', error)
+    logRouteError({ req, error: error, action: '搜索会话失败' })
     res.status(500).json({ success: false, message: '搜索会话失败' })
   }
 })
@@ -3331,7 +3443,7 @@ app.post('/api/conversations/:id/messages', authMiddleware, async (req, res) => 
 
     res.json({ success: true })
   } catch (error) {
-    console.error('保存会话消息失败:', error)
+    logRouteError({ req, error: error, action: '保存会话消息失败' })
     res.status(500).json({ success: false, message: '保存会话消息失败' })
   }
 })
@@ -3341,7 +3453,7 @@ app.delete('/api/conversations/:id', authMiddleware, async (req, res) => {
     await pool.execute('DELETE FROM conversations WHERE id = ? AND user_id = ?', [req.params.id, req.user.id])
     res.json({ success: true })
   } catch (error) {
-    console.error('删除会话失败:', error)
+    logRouteError({ req, error: error, action: '删除会话失败' })
     res.status(500).json({ success: false, message: '删除会话失败' })
   }
 })
@@ -3356,7 +3468,7 @@ app.get('/api/learning/progress', authMiddleware, async (req, res) => {
     })
     res.json({ success: true, progress })
   } catch (error) {
-    console.error('获取学习进度失败:', error)
+    logRouteError({ req, error: error, action: '获取学习进度失败' })
     res.status(500).json({ success: false, message: '获取学习进度失败' })
   }
 })
@@ -3377,7 +3489,7 @@ app.put('/api/learning/progress', authMiddleware, async (req, res) => {
     )
     res.json({ success: true, progress: normalizedProgress })
   } catch (error) {
-    console.error('更新学习进度失败:', error)
+    logRouteError({ req, error: error, action: '更新学习进度失败' })
     res.status(500).json({ success: false, message: '更新学习进度失败' })
   }
 })
@@ -3394,7 +3506,7 @@ app.get('/api/cultivation', authMiddleware, async (req, res) => {
     }
     res.json({ success: true, data: rows[0] })
   } catch (error) {
-    console.error('获取修炼数据失败:', error)
+    logRouteError({ req, error: error, action: '获取修炼数据失败' })
     res.status(500).json({ success: false, message: '获取修炼数据失败' })
   }
 })
@@ -3413,7 +3525,7 @@ app.put('/api/cultivation', authMiddleware, async (req, res) => {
     )
     res.json({ success: true })
   } catch (error) {
-    console.error('更新修炼数据失败:', error)
+    logRouteError({ req, error: error, action: '更新修炼数据失败' })
     res.status(500).json({ success: false, message: '更新修炼数据失败' })
   }
 })
@@ -3450,7 +3562,7 @@ app.get('/api/learning/stats', authMiddleware, async (req, res) => {
       }
     })
   } catch (error) {
-    console.error('获取学习统计失败:', error)
+    logRouteError({ req, error: error, action: '获取学习统计失败' })
     res.status(500).json({ success: false, message: '获取学习统计失败' })
   }
 })
@@ -3466,7 +3578,7 @@ app.put('/api/learning/stats', authMiddleware, async (req, res) => {
     )
     res.json({ success: true })
   } catch (error) {
-    console.error('更新学习统计失败:', error)
+    logRouteError({ req, error: error, action: '更新学习统计失败' })
     res.status(500).json({ success: false, message: '更新学习统计失败' })
   }
 })
@@ -3484,7 +3596,7 @@ app.get('/api/learning/goals', authMiddleware, async (req, res) => {
     }))
     res.json({ success: true, data: goals })
   } catch (error) {
-    console.error('获取学习目标失败:', error)
+    logRouteError({ req, error: error, action: '获取学习目标失败' })
     res.status(500).json({ success: false, message: '获取学习目标失败' })
   }
 })
@@ -3502,7 +3614,7 @@ app.post('/api/learning/goals', authMiddleware, async (req, res) => {
     )
     res.status(201).json({ success: true, goal: { id, title, targetDate, progress: progress || 0, completed: !!completed } })
   } catch (error) {
-    console.error('创建学习目标失败:', error)
+    logRouteError({ req, error: error, action: '创建学习目标失败' })
     res.status(500).json({ success: false, message: '创建学习目标失败' })
   }
 })
@@ -3526,7 +3638,7 @@ app.patch('/api/learning/goals/:id', authMiddleware, async (req, res) => {
     await pool.execute(`UPDATE learning_goals SET ${fields.join(', ')} WHERE id = ? AND user_id = ?`, params)
     res.json({ success: true })
   } catch (error) {
-    console.error('更新学习目标失败:', error)
+    logRouteError({ req, error: error, action: '更新学习目标失败' })
     res.status(500).json({ success: false, message: '更新学习目标失败' })
   }
 })
@@ -3536,7 +3648,7 @@ app.delete('/api/learning/goals/:id', authMiddleware, async (req, res) => {
     await pool.execute('DELETE FROM learning_goals WHERE id = ? AND user_id = ?', [req.params.id, req.user.id])
     res.json({ success: true })
   } catch (error) {
-    console.error('删除学习目标失败:', error)
+    logRouteError({ req, error: error, action: '删除学习目标失败' })
     res.status(500).json({ success: false, message: '删除学习目标失败' })
   }
 })
@@ -3555,7 +3667,7 @@ app.get('/api/learning/records', authMiddleware, async (req, res) => {
     }))
     res.json({ success: true, data: records })
   } catch (error) {
-    console.error('获取学习记录失败:', error)
+    logRouteError({ req, error: error, action: '获取学习记录失败' })
     res.status(500).json({ success: false, message: '获取学习记录失败' })
   }
 })
@@ -3570,7 +3682,7 @@ app.post('/api/learning/records', authMiddleware, async (req, res) => {
     )
     res.status(201).json({ success: true, record: { id, lessonId } })
   } catch (error) {
-    console.error('创建学习记录失败:', error)
+    logRouteError({ req, error: error, action: '创建学习记录失败' })
     res.status(500).json({ success: false, message: '创建学习记录失败' })
   }
 })
@@ -3588,7 +3700,7 @@ app.get('/api/notes', authMiddleware, async (req, res) => {
     const [rows] = await pool.execute(`SELECT * FROM user_notes ${where} ORDER BY updated_at DESC`, params)
     res.json({ success: true, notes: rows.map(formatNote) })
   } catch (error) {
-    console.error('获取笔记失败:', error)
+    logRouteError({ req, error: error, action: '获取笔记失败' })
     res.status(500).json({ success: false, message: '获取笔记失败' })
   }
 })
@@ -3622,7 +3734,7 @@ app.post('/api/notes', authMiddleware, async (req, res) => {
     const [rows] = await pool.execute('SELECT * FROM user_notes WHERE id = ? AND user_id = ?', [id, req.user.id])
     res.status(201).json({ success: true, note: formatNote(rows[0]) })
   } catch (error) {
-    console.error('创建笔记失败:', error)
+    logRouteError({ req, error: error, action: '创建笔记失败' })
     res.status(500).json({ success: false, message: '创建笔记失败' })
   }
 })
@@ -3650,7 +3762,7 @@ app.patch('/api/notes/:id', authMiddleware, async (req, res) => {
     if (rows.length === 0) return res.status(404).json({ success: false, message: '笔记不存在' })
     res.json({ success: true, note: formatNote(rows[0]) })
   } catch (error) {
-    console.error('更新笔记失败:', error)
+    logRouteError({ req, error: error, action: '更新笔记失败' })
     res.status(500).json({ success: false, message: '更新笔记失败' })
   }
 })
@@ -3660,7 +3772,7 @@ app.delete('/api/notes/:id', authMiddleware, async (req, res) => {
     await pool.execute('DELETE FROM user_notes WHERE id = ? AND user_id = ?', [req.params.id, req.user.id])
     res.json({ success: true })
   } catch (error) {
-    console.error('删除笔记失败:', error)
+    logRouteError({ req, error: error, action: '删除笔记失败' })
     res.status(500).json({ success: false, message: '删除笔记失败' })
   }
 })
@@ -3687,13 +3799,18 @@ app.get('/api/community/posts', authMiddleware, async (req, res) => {
     const where = whereParts.length > 0 ? `WHERE ${whereParts.join(' AND ')}` : ''
     const [rows] = await pool.query(
       `SELECT p.*, u.username, u.display_name,
-        (SELECT COUNT(*) FROM community_likes l WHERE l.post_id = p.id) AS like_count,
-        (SELECT COUNT(*) FROM community_comments c WHERE c.post_id = p.id AND c.status = 'published') AS comment_count,
-        (SELECT COUNT(*) FROM community_bookmarks b WHERE b.post_id = p.id) AS bookmark_count,
-        EXISTS(SELECT 1 FROM community_likes l WHERE l.post_id = p.id AND l.user_id = ?) AS liked,
-        EXISTS(SELECT 1 FROM community_bookmarks b WHERE b.post_id = p.id AND b.user_id = ?) AS bookmarked
+        COALESCE(agg_l.like_count, 0) AS like_count,
+        COALESCE(agg_c.comment_count, 0) AS comment_count,
+        COALESCE(agg_b.bookmark_count, 0) AS bookmark_count,
+        (ul.post_id IS NOT NULL) AS liked,
+        (ub.post_id IS NOT NULL) AS bookmarked
        FROM community_posts p
        LEFT JOIN users u ON u.id = p.user_id
+       LEFT JOIN (SELECT post_id, COUNT(*) AS like_count FROM community_likes GROUP BY post_id) agg_l ON agg_l.post_id = p.id
+       LEFT JOIN (SELECT post_id, COUNT(*) AS comment_count FROM community_comments WHERE status = 'published' GROUP BY post_id) agg_c ON agg_c.post_id = p.id
+       LEFT JOIN (SELECT post_id, COUNT(*) AS bookmark_count FROM community_bookmarks GROUP BY post_id) agg_b ON agg_b.post_id = p.id
+       LEFT JOIN community_likes ul ON ul.post_id = p.id AND ul.user_id = ?
+       LEFT JOIN community_bookmarks ub ON ub.post_id = p.id AND ub.user_id = ?
        ${where}
        ORDER BY p.is_pinned DESC, p.created_at DESC
        LIMIT ? OFFSET ?`,
@@ -3706,7 +3823,7 @@ app.get('/api/community/posts', authMiddleware, async (req, res) => {
 
     res.json({ success: true, data: rows.map(formatCommunityPost), pagination: { page, pageSize, total: countRows[0].total } })
   } catch (error) {
-    console.error('获取社区帖子失败:', error)
+    logRouteError({ req, error, action: '获取社区帖子失败' })
     res.status(500).json({ success: false, message: '获取社区帖子失败' })
   }
 })
@@ -3718,10 +3835,16 @@ app.post('/api/community/posts', authMiddleware, async (req, res) => {
       return res.status(400).json({ success: false, message: '标题和内容不能为空' })
     }
 
+    const trimmedTitle = String(title).trim().slice(0, 200)
+    const trimmedContent = String(content).trim().slice(0, 10000)
+    if (!trimmedTitle || !trimmedContent) {
+      return res.status(400).json({ success: false, message: '标题和内容不能为空' })
+    }
+
     const id = randomUUID()
     await pool.execute(
       'INSERT INTO community_posts (id, user_id, title, content, tags, status) VALUES (?, ?, ?, ?, ?, ?)',
-      [id, req.user.id, String(title).trim(), String(content).trim(), JSON.stringify(Array.isArray(tags) ? tags : []), 'published']
+      [id, req.user.id, trimmedTitle, trimmedContent, JSON.stringify(Array.isArray(tags) ? tags : []), 'published']
     )
     const [rows] = await pool.execute(
       `SELECT p.*, u.username, u.display_name,
@@ -3732,7 +3855,7 @@ app.post('/api/community/posts', authMiddleware, async (req, res) => {
 
     res.status(201).json({ success: true, post: formatCommunityPost(rows[0]) })
   } catch (error) {
-    console.error('发布社区帖子失败:', error)
+    logRouteError({ req, error: error, action: '发布社区帖子失败' })
     res.status(500).json({ success: false, message: '发布社区帖子失败' })
   }
 })
@@ -3749,7 +3872,7 @@ app.get('/api/community/posts/:id/comments', authMiddleware, async (req, res) =>
     )
     res.json({ success: true, data: rows.map(formatCommunityComment) })
   } catch (error) {
-    console.error('获取社区评论失败:', error)
+    logRouteError({ req, error: error, action: '获取社区评论失败' })
     res.status(500).json({ success: false, message: '获取社区评论失败' })
   }
 })
@@ -3761,6 +3884,11 @@ app.post('/api/community/posts/:id/comments', authMiddleware, async (req, res) =
       return res.status(400).json({ success: false, message: '评论内容不能为空' })
     }
 
+    const trimmedContent = String(content).trim().slice(0, 5000)
+    if (!trimmedContent) {
+      return res.status(400).json({ success: false, message: '评论内容不能为空' })
+    }
+
     const [posts] = await pool.execute('SELECT id FROM community_posts WHERE id = ? AND status = ?', [req.params.id, 'published'])
     if (posts.length === 0) {
       return res.status(404).json({ success: false, message: '帖子不存在或不可评论' })
@@ -3769,7 +3897,7 @@ app.post('/api/community/posts/:id/comments', authMiddleware, async (req, res) =
     const id = randomUUID()
     await pool.execute(
       'INSERT INTO community_comments (id, post_id, user_id, content, parent_id, status) VALUES (?, ?, ?, ?, ?, ?)',
-      [id, req.params.id, req.user.id, String(content).trim(), parentId, 'published']
+      [id, req.params.id, req.user.id, trimmedContent, parentId, 'published']
     )
     const [rows] = await pool.execute(
       `SELECT c.*, u.username, u.display_name
@@ -3779,7 +3907,7 @@ app.post('/api/community/posts/:id/comments', authMiddleware, async (req, res) =
 
     res.status(201).json({ success: true, comment: formatCommunityComment(rows[0]) })
   } catch (error) {
-    console.error('发布社区评论失败:', error)
+    logRouteError({ req, error: error, action: '发布社区评论失败' })
     res.status(500).json({ success: false, message: '发布社区评论失败' })
   }
 })
@@ -3798,7 +3926,7 @@ app.post('/api/community/posts/:id/like', authMiddleware, async (req, res) => {
     const [countRows] = await pool.execute('SELECT COUNT(*) AS total FROM community_likes WHERE post_id = ?', [req.params.id])
     res.json({ success: true, liked: Boolean(liked), likeCount: countRows[0].total })
   } catch (error) {
-    console.error('更新点赞失败:', error)
+    logRouteError({ req, error: error, action: '更新点赞失败' })
     res.status(500).json({ success: false, message: '更新点赞失败' })
   }
 })
@@ -3816,7 +3944,7 @@ app.post('/api/community/posts/:id/bookmark', authMiddleware, async (req, res) =
     }
     res.json({ success: true, bookmarked: Boolean(bookmarked) })
   } catch (error) {
-    console.error('更新收藏失败:', error)
+    logRouteError({ req, error: error, action: '更新收藏失败' })
     res.status(500).json({ success: false, message: '更新收藏失败' })
   }
 })
@@ -3842,7 +3970,7 @@ app.post('/api/community/reports', authMiddleware, async (req, res) => {
 
     res.status(201).json({ success: true, id })
   } catch (error) {
-    console.error('提交举报失败:', error)
+    logRouteError({ req, error: error, action: '提交举报失败' })
     res.status(500).json({ success: false, message: '提交举报失败' })
   }
 })
@@ -3860,7 +3988,7 @@ app.post('/api/community/follow', authMiddleware, async (req, res) => {
     )
     res.json({ success: true, followed: true })
   } catch (error) {
-    console.error('关注失败:', error)
+    logRouteError({ req, error: error, action: '关注失败' })
     res.status(500).json({ success: false, message: '关注失败' })
   }
 })
@@ -3873,7 +4001,7 @@ app.delete('/api/community/follow/:userId', authMiddleware, async (req, res) => 
     )
     res.json({ success: true, followed: false })
   } catch (error) {
-    console.error('取消关注失败:', error)
+    logRouteError({ req, error: error, action: '取消关注失败' })
     res.status(500).json({ success: false, message: '取消关注失败' })
   }
 })
@@ -3886,7 +4014,7 @@ app.get('/api/community/follows', authMiddleware, async (req, res) => {
     )
     res.json({ success: true, data: rows.map(r => r.following_id) })
   } catch (error) {
-    console.error('获取关注列表失败:', error)
+    logRouteError({ req, error: error, action: '获取关注列表失败' })
     res.status(500).json({ success: false, message: '获取关注列表失败' })
   }
 })
@@ -3905,7 +4033,7 @@ app.get('/api/community/drafts', authMiddleware, async (req, res) => {
     }))
     res.json({ success: true, data: drafts })
   } catch (error) {
-    console.error('获取草稿列表失败:', error)
+    logRouteError({ req, error: error, action: '获取草稿列表失败' })
     res.status(500).json({ success: false, message: '获取草稿列表失败' })
   }
 })
@@ -3920,7 +4048,7 @@ app.post('/api/community/drafts', authMiddleware, async (req, res) => {
     )
     res.status(201).json({ success: true, draft: { id, title, content, tags: tags || [] } })
   } catch (error) {
-    console.error('保存草稿失败:', error)
+    logRouteError({ req, error: error, action: '保存草稿失败' })
     res.status(500).json({ success: false, message: '保存草稿失败' })
   }
 })
@@ -3938,7 +4066,7 @@ app.patch('/api/community/drafts/:id', authMiddleware, async (req, res) => {
     )
     res.json({ success: true })
   } catch (error) {
-    console.error('更新草稿失败:', error)
+    logRouteError({ req, error: error, action: '更新草稿失败' })
     res.status(500).json({ success: false, message: '更新草稿失败' })
   }
 })
@@ -3948,7 +4076,7 @@ app.delete('/api/community/drafts/:id', authMiddleware, async (req, res) => {
     await pool.execute('DELETE FROM community_drafts WHERE id = ? AND user_id = ?', [req.params.id, req.user.id])
     res.json({ success: true })
   } catch (error) {
-    console.error('删除草稿失败:', error)
+    logRouteError({ req, error: error, action: '删除草稿失败' })
     res.status(500).json({ success: false, message: '删除草稿失败' })
   }
 })
@@ -3969,7 +4097,7 @@ app.get('/api/notifications', authMiddleware, async (req, res) => {
     )
     res.json({ success: true, data: rows, pagination: { page, pageSize, total: countRows[0].total } })
   } catch (error) {
-    console.error('获取通知失败:', error)
+    logRouteError({ req, error: error, action: '获取通知失败' })
     res.status(500).json({ success: false, message: '获取通知失败' })
   }
 })
@@ -3982,7 +4110,7 @@ app.get('/api/notifications/unread-count', authMiddleware, async (req, res) => {
     )
     res.json({ success: true, count: rows[0].count })
   } catch (error) {
-    console.error('获取未读通知数失败:', error)
+    logRouteError({ req, error: error, action: '获取未读通知数失败' })
     res.status(500).json({ success: false, message: '获取未读通知数失败' })
   }
 })
@@ -3996,7 +4124,7 @@ app.patch('/api/notifications/:id/read', authMiddleware, async (req, res) => {
     await pool.execute('UPDATE user_notifications SET is_read = TRUE WHERE id = ?', [req.params.id])
     res.json({ success: true })
   } catch (error) {
-    console.error('标记通知已读失败:', error)
+    logRouteError({ req, error: error, action: '标记通知已读失败' })
     res.status(500).json({ success: false, message: '标记通知已读失败' })
   }
 })
@@ -4006,7 +4134,7 @@ app.patch('/api/notifications/read-all', authMiddleware, async (req, res) => {
     await pool.execute('UPDATE user_notifications SET is_read = TRUE WHERE user_id = ? AND is_read = FALSE', [req.user.id])
     res.json({ success: true })
   } catch (error) {
-    console.error('标记全部已读失败:', error)
+    logRouteError({ req, error: error, action: '标记全部已读失败' })
     res.status(500).json({ success: false, message: '标记全部已读失败' })
   }
 })
@@ -4018,7 +4146,7 @@ app.get('/api/resources/categories', async (req, res) => {
     )
     res.json({ success: true, data: rows.map(formatResourceCategory) })
   } catch (error) {
-    console.error('获取资源分类失败:', error)
+    logRouteError({ req, error: error, action: '获取资源分类失败' })
     res.status(500).json({ success: false, message: '获取资源分类失败' })
   }
 })
@@ -4071,7 +4199,7 @@ app.get('/api/resources', async (req, res) => {
 
     res.json({ success: true, data: rows.map(formatResource), pagination: { page, pageSize, total: countRows[0].total } })
   } catch (error) {
-    console.error('获取资源列表失败:', error)
+    logRouteError({ req, error: error, action: '获取资源列表失败' })
     res.status(500).json({ success: false, message: '获取资源列表失败' })
   }
 })
@@ -4081,7 +4209,7 @@ app.post('/api/resources/:id/view', async (req, res) => {
     await pool.execute('UPDATE resources SET view_count = view_count + 1 WHERE id = ?', [req.params.id])
     res.json({ success: true })
   } catch (error) {
-    console.error('记录资源浏览失败:', error)
+    logRouteError({ req, error: error, action: '记录资源浏览失败' })
     res.status(500).json({ success: false, message: '记录资源浏览失败' })
   }
 })
@@ -4091,7 +4219,7 @@ app.post('/api/resources/:id/download', async (req, res) => {
     await pool.execute('UPDATE resources SET download_count = download_count + 1 WHERE id = ?', [req.params.id])
     res.json({ success: true })
   } catch (error) {
-    console.error('记录资源下载失败:', error)
+    logRouteError({ req, error: error, action: '记录资源下载失败' })
     res.status(500).json({ success: false, message: '记录资源下载失败' })
   }
 })
@@ -4112,7 +4240,7 @@ app.post('/api/tts/tasks', authMiddleware, async (req, res) => {
     const [rows] = await pool.execute('SELECT * FROM tts_tasks WHERE id = ?', [id])
     res.status(201).json({ success: true, task: formatTtsTask(rows[0]) })
   } catch (error) {
-    console.error('创建 TTS 任务失败:', error)
+    logRouteError({ req, error: error, action: '创建 TTS 任务失败' })
     res.status(500).json({ success: false, message: '创建 TTS 任务失败' })
   }
 })
@@ -4125,7 +4253,7 @@ app.get('/api/tts/tasks', authMiddleware, async (req, res) => {
     )
     res.json({ success: true, data: rows.map(formatTtsTask) })
   } catch (error) {
-    console.error('获取 TTS 任务失败:', error)
+    logRouteError({ req, error: error, action: '获取 TTS 任务失败' })
     res.status(500).json({ success: false, message: '获取 TTS 任务失败' })
   }
 })
@@ -4173,7 +4301,7 @@ app.post('/api/admin/auth/login', async (req, res) => {
 
     res.json({ success: true, token: generateAdminToken(formatted), admin: formatted })
   } catch (error) {
-    console.error('管理员登录失败:', error)
+    logRouteError({ req, error: error, action: '管理员登录失败' })
     res.status(500).json({ success: false, message: '管理员登录失败' })
   }
 })
@@ -4186,7 +4314,7 @@ app.get('/api/admin/auth/me', adminAuthMiddleware, async (req, res) => {
     }
     res.json({ success: true, admin: formatAdmin(admins[0]) })
   } catch (error) {
-    console.error('获取管理员信息失败:', error)
+    logRouteError({ req, error: error, action: '获取管理员信息失败' })
     res.status(500).json({ success: false, message: '获取管理员信息失败' })
   }
 })
@@ -4236,7 +4364,7 @@ app.get('/api/admin/learning/paths', adminAuthMiddleware, requirePermission('lea
 
     res.json({ success: true, data: knownPaths.concat(extraPaths) })
   } catch (error) {
-    console.error('后台获取学习路径失败:', error)
+    logRouteError({ req, error: error, action: '后台获取学习路径失败' })
     res.status(500).json({ success: false, message: '后台获取学习路径失败' })
   }
 })
@@ -4293,7 +4421,7 @@ app.get('/api/admin/learning/progress', adminAuthMiddleware, requirePermission('
       pagination: { page, pageSize, total: countRows[0].total }
     })
   } catch (error) {
-    console.error('后台获取学习进度失败:', error)
+    logRouteError({ req, error: error, action: '后台获取学习进度失败' })
     res.status(500).json({ success: false, message: '后台获取学习进度失败' })
   }
 })
@@ -4342,7 +4470,7 @@ app.get('/api/admin/learning/chapters', adminAuthMiddleware, requirePermission('
       })
     })
   } catch (error) {
-    console.error('后台获取学习章节统计失败:', error)
+    logRouteError({ req, error: error, action: '后台获取学习章节统计失败' })
     res.status(500).json({ success: false, message: '后台获取学习章节统计失败' })
   }
 })
@@ -4402,7 +4530,7 @@ app.patch('/api/admin/auth/profile', adminAuthMiddleware, async (req, res) => {
 
     res.json({ success: true, admin: formatted, token: generateAdminToken(formatted) })
   } catch (error) {
-    console.error('更新管理员账号信息失败:', error)
+    logRouteError({ req, error: error, action: '更新管理员账号信息失败' })
     res.status(500).json({ success: false, message: '更新管理员账号信息失败' })
   }
 })
@@ -4429,7 +4557,7 @@ app.get('/api/admin/users', adminAuthMiddleware, requirePermission('user:list'),
 
     res.json({ success: true, data: rows.map(formatUser), pagination: { page, pageSize, total: countRows[0].total } })
   } catch (error) {
-    console.error('获取用户列表失败:', error)
+    logRouteError({ req, error: error, action: '获取用户列表失败' })
     res.status(500).json({ success: false, message: '获取用户列表失败' })
   }
 })
@@ -4441,7 +4569,7 @@ app.patch('/api/admin/users/:id/avatar', adminAuthMiddleware, requirePermission(
       return res.status(400).json({ success: false, message: 'action 必须是 approve 或 reject' })
     }
 
-    const [users] = await pool.execute('SELECT * FROM users WHERE id = ?', [req.params.id])
+    const [users] = await pool.execute(`SELECT ${SAFE_USER_COLUMNS_NO_HASH} FROM users WHERE id = ?`, [req.params.id])
     if (users.length === 0) {
       return res.status(404).json({ success: false, message: '用户不存在' })
     }
@@ -4473,11 +4601,11 @@ app.patch('/api/admin/users/:id/avatar', adminAuthMiddleware, requirePermission(
       )
     }
 
-    const [updated] = await pool.execute('SELECT * FROM users WHERE id = ?', [req.params.id])
+    const [updated] = await pool.execute(`SELECT ${SAFE_USER_COLUMNS_NO_HASH} FROM users WHERE id = ?`, [req.params.id])
     await auditLog(req, `user.avatar.${action}`, 'user', req.params.id, formatUser(user), formatUser(updated[0]))
     res.json({ success: true, user: formatUser(updated[0]) })
   } catch (error) {
-    console.error('审核用户头像失败:', error)
+    logRouteError({ req, error: error, action: '审核用户头像失败' })
     res.status(500).json({ success: false, message: '审核用户头像失败' })
   }
 })
@@ -4489,18 +4617,18 @@ app.patch('/api/admin/users/:id/status', adminAuthMiddleware, requirePermission(
       return res.status(400).json({ success: false, message: 'is_active 必须是布尔值' })
     }
 
-    const [users] = await pool.execute('SELECT * FROM users WHERE id = ?', [req.params.id])
+    const [users] = await pool.execute(`SELECT ${SAFE_USER_COLUMNS_NO_HASH} FROM users WHERE id = ?`, [req.params.id])
     if (users.length === 0) {
       return res.status(404).json({ success: false, message: '用户不存在' })
     }
 
     await pool.execute('UPDATE users SET is_active = ? WHERE id = ?', [is_active, req.params.id])
-    const [updated] = await pool.execute('SELECT * FROM users WHERE id = ?', [req.params.id])
+    const [updated] = await pool.execute(`SELECT ${SAFE_USER_COLUMNS_NO_HASH} FROM users WHERE id = ?`, [req.params.id])
     await auditLog(req, 'user.update_status', 'user', req.params.id, formatUser(users[0]), formatUser(updated[0]))
 
     res.json({ success: true, user: formatUser(updated[0]) })
   } catch (error) {
-    console.error('更新用户状态失败:', error)
+    logRouteError({ req, error: error, action: '更新用户状态失败' })
     res.status(500).json({ success: false, message: '更新用户状态失败' })
   }
 })
@@ -4508,7 +4636,7 @@ app.patch('/api/admin/users/:id/status', adminAuthMiddleware, requirePermission(
 app.patch('/api/admin/users/:id', adminAuthMiddleware, requirePermission('user:update'), async (req, res) => {
   try {
     const { username, email, display_name, subscription_tier, subscription_expiry, password } = req.body
-    const [users] = await pool.execute('SELECT * FROM users WHERE id = ?', [req.params.id])
+    const [users] = await pool.execute(`SELECT ${SAFE_USER_COLUMNS} FROM users WHERE id = ?`, [req.params.id])
     if (users.length === 0) {
       return res.status(404).json({ success: false, message: '用户不存在' })
     }
@@ -4530,7 +4658,7 @@ app.patch('/api/admin/users/:id', adminAuthMiddleware, requirePermission('user:u
 
     params.push(req.params.id)
     await pool.execute(`UPDATE users SET ${updates.join(', ')} WHERE id = ?`, params)
-    const [updated] = await pool.execute('SELECT * FROM users WHERE id = ?', [req.params.id])
+    const [updated] = await pool.execute(`SELECT ${SAFE_USER_COLUMNS_NO_HASH} FROM users WHERE id = ?`, [req.params.id])
     await auditLog(req, 'user.update', 'user', req.params.id, formatUser(users[0]), formatUser(updated[0]))
 
     res.json({ success: true, user: formatUser(updated[0]) })
@@ -4538,7 +4666,7 @@ app.patch('/api/admin/users/:id', adminAuthMiddleware, requirePermission('user:u
     if (error.code === 'ER_DUP_ENTRY') {
       return res.status(409).json({ success: false, message: '用户名或邮箱已被占用' })
     }
-    console.error('更新用户信息失败:', error)
+    logRouteError({ req, error: error, action: '更新用户信息失败' })
     res.status(500).json({ success: false, message: '更新用户信息失败' })
   }
 })
@@ -4550,7 +4678,7 @@ app.post('/api/admin/users/:id/reset-password', adminAuthMiddleware, requirePerm
       return res.status(400).json({ success: false, message: '密码不能少于 6 个字符' })
     }
 
-    const [users] = await pool.execute('SELECT * FROM users WHERE id = ?', [req.params.id])
+    const [users] = await pool.execute(`SELECT ${SAFE_USER_COLUMNS} FROM users WHERE id = ?`, [req.params.id])
     if (users.length === 0) {
       return res.status(404).json({ success: false, message: '用户不存在' })
     }
@@ -4561,7 +4689,7 @@ app.post('/api/admin/users/:id/reset-password', adminAuthMiddleware, requirePerm
 
     res.json({ success: true, message: '密码已重置' })
   } catch (error) {
-    console.error('重置密码失败:', error)
+    logRouteError({ req, error: error, action: '重置密码失败' })
     res.status(500).json({ success: false, message: '重置密码失败' })
   }
 })
@@ -4583,7 +4711,7 @@ app.get('/api/admin/configs', adminAuthMiddleware, requirePermission('content:ma
       }
     }) })
   } catch (error) {
-    console.error('获取系统配置失败:', error)
+    logRouteError({ req, error: error, action: '获取系统配置失败' })
     res.status(500).json({ success: false, message: '获取系统配置失败' })
   }
 })
@@ -4606,7 +4734,7 @@ app.put('/api/admin/configs/:key', adminAuthMiddleware, requirePermission('conte
 
     res.json({ success: true, config: afterRows[0] })
   } catch (error) {
-    console.error('保存系统配置失败:', error)
+    logRouteError({ req, error: error, action: '保存系统配置失败' })
     res.status(500).json({ success: false, message: '保存系统配置失败' })
   }
 })
@@ -4622,7 +4750,7 @@ app.delete('/api/admin/configs/:key', adminAuthMiddleware, requirePermission('co
     await auditLog(req, 'config.delete', 'system_config', configKey, beforeRows[0], null)
     res.json({ success: true })
   } catch (error) {
-    console.error('删除系统配置失败:', error)
+    logRouteError({ req, error: error, action: '删除系统配置失败' })
     res.status(500).json({ success: false, message: '删除系统配置失败' })
   }
 })
@@ -4651,7 +4779,7 @@ app.get('/api/admin/ai-providers', adminAuthMiddleware, requirePermission('conte
     }))
     res.json({ success: true, data })
   } catch (error) {
-    console.error('获取 AI 供应商配置失败:', error)
+    logRouteError({ req, error: error, action: '获取 AI 供应商配置失败' })
     res.status(500).json({ success: false, message: '获取 AI 供应商配置失败' })
   }
 })
@@ -4716,7 +4844,7 @@ app.put('/api/admin/ai-providers/:name', adminAuthMiddleware, requirePermission(
       enabled: next.enabled !== false
     })
   } catch (error) {
-    console.error('保存 AI 供应商配置失败:', error)
+    logRouteError({ req, error: error, action: '保存 AI 供应商配置失败' })
     res.status(500).json({ success: false, message: '保存 AI 供应商配置失败' })
   }
 })
@@ -4766,7 +4894,7 @@ app.post('/api/admin/ai-providers/:name/test', adminAuthMiddleware, requirePermi
       usage: data.usage || null
     })
   } catch (error) {
-    console.error('AI 供应商连通测试失败:', error)
+    logRouteError({ req, error: error, action: 'AI 供应商连通测试失败' })
     res.status(502).json({ success: false, message: error.message || 'AI 供应商连通测试失败', durationMs: Date.now() - startedAt })
   }
 })
@@ -4783,7 +4911,7 @@ app.get('/api/admin/audit-logs', adminAuthMiddleware, requirePermission('audit:r
     const [countRows] = await pool.execute('SELECT COUNT(*) AS total FROM admin_operation_logs')
     res.json({ success: true, data: rows, pagination: { page, pageSize, total: countRows[0].total } })
   } catch (error) {
-    console.error('获取审计日志失败:', error)
+    logRouteError({ req, error: error, action: '获取审计日志失败' })
     res.status(500).json({ success: false, message: '获取审计日志失败' })
   }
 })
@@ -4800,11 +4928,14 @@ app.get('/api/admin/community/posts', adminAuthMiddleware, requirePermission('co
 
     const [rows] = await pool.query(
       `SELECT p.*, u.username, u.display_name,
-        (SELECT COUNT(*) FROM community_likes l WHERE l.post_id = p.id) AS like_count,
-        (SELECT COUNT(*) FROM community_comments c WHERE c.post_id = p.id) AS comment_count,
-        (SELECT COUNT(*) FROM community_bookmarks b WHERE b.post_id = p.id) AS bookmark_count
+        COALESCE(agg_l.like_count, 0) AS like_count,
+        COALESCE(agg_c.comment_count, 0) AS comment_count,
+        COALESCE(agg_b.bookmark_count, 0) AS bookmark_count
        FROM community_posts p
        LEFT JOIN users u ON u.id = p.user_id
+       LEFT JOIN (SELECT post_id, COUNT(*) AS like_count FROM community_likes GROUP BY post_id) agg_l ON agg_l.post_id = p.id
+       LEFT JOIN (SELECT post_id, COUNT(*) AS comment_count FROM community_comments GROUP BY post_id) agg_c ON agg_c.post_id = p.id
+       LEFT JOIN (SELECT post_id, COUNT(*) AS bookmark_count FROM community_bookmarks GROUP BY post_id) agg_b ON agg_b.post_id = p.id
        ${where}
        ORDER BY p.created_at DESC
        LIMIT ? OFFSET ?`,
@@ -4813,7 +4944,7 @@ app.get('/api/admin/community/posts', adminAuthMiddleware, requirePermission('co
     const [countRows] = await pool.query(`SELECT COUNT(*) AS total FROM community_posts p ${where}`, params)
     res.json({ success: true, data: rows.map(formatCommunityPost), pagination: { page, pageSize, total: countRows[0].total } })
   } catch (error) {
-    console.error('后台获取社区帖子失败:', error)
+    logRouteError({ req, error, action: '后台获取社区帖子失败' })
     res.status(500).json({ success: false, message: '后台获取社区帖子失败' })
   }
 })
@@ -4848,7 +4979,7 @@ app.patch('/api/admin/community/posts/:id/status', adminAuthMiddleware, requireP
     await auditLog(req, 'community.post.moderate', 'community_post', req.params.id, beforeRows[0], { ...afterRows[0], reason })
     res.json({ success: true, post: formatCommunityPost(afterRows[0]) })
   } catch (error) {
-    console.error('审核社区帖子失败:', error)
+    logRouteError({ req, error: error, action: '审核社区帖子失败' })
     res.status(500).json({ success: false, message: '审核社区帖子失败' })
   }
 })
@@ -4868,7 +4999,7 @@ app.get('/api/admin/community/reports', adminAuthMiddleware, requirePermission('
     const [countRows] = await pool.execute(`SELECT COUNT(*) AS total FROM community_reports ${where}`, params)
     res.json({ success: true, data: rows, pagination: { page, pageSize, total: countRows[0].total } })
   } catch (error) {
-    console.error('获取社区举报失败:', error)
+    logRouteError({ req, error: error, action: '获取社区举报失败' })
     res.status(500).json({ success: false, message: '获取社区举报失败' })
   }
 })
@@ -4906,7 +5037,7 @@ app.patch('/api/admin/community/reports/:id/status', adminAuthMiddleware, requir
 
     res.json({ success: true, report: afterRows[0] })
   } catch (error) {
-    console.error('处理社区举报失败:', error)
+    logRouteError({ req, error: error, action: '处理社区举报失败' })
     res.status(500).json({ success: false, message: '处理社区举报失败' })
   }
 })
@@ -4916,7 +5047,7 @@ app.get('/api/admin/resources/categories', adminAuthMiddleware, requirePermissio
     const [rows] = await pool.execute('SELECT * FROM resource_categories ORDER BY sort_order ASC, created_at ASC')
     res.json({ success: true, data: rows.map(formatResourceCategory) })
   } catch (error) {
-    console.error('后台获取资源分类失败:', error)
+    logRouteError({ req, error: error, action: '后台获取资源分类失败' })
     res.status(500).json({ success: false, message: '后台获取资源分类失败' })
   }
 })
@@ -4936,7 +5067,7 @@ app.post('/api/admin/resources/categories', adminAuthMiddleware, requirePermissi
     await auditLog(req, 'resource.category.create', 'resource_category', id, null, rows[0])
     res.status(201).json({ success: true, category: formatResourceCategory(rows[0]) })
   } catch (error) {
-    console.error('创建资源分类失败:', error)
+    logRouteError({ req, error: error, action: '创建资源分类失败' })
     res.status(500).json({ success: false, message: '创建资源分类失败' })
   }
 })
@@ -4971,7 +5102,7 @@ app.get('/api/admin/resources', adminAuthMiddleware, requirePermission('resource
     const [countRows] = await pool.execute(`SELECT COUNT(*) AS total FROM resources r ${where}`, params)
     res.json({ success: true, data: rows.map(formatResource), pagination: { page, pageSize, total: countRows[0].total } })
   } catch (error) {
-    console.error('后台获取资源列表失败:', error)
+    logRouteError({ req, error: error, action: '后台获取资源列表失败' })
     res.status(500).json({ success: false, message: '后台获取资源列表失败' })
   }
 })
@@ -5009,7 +5140,7 @@ app.post('/api/admin/resources', adminAuthMiddleware, requirePermission('resourc
     await auditLog(req, 'resource.create', 'resource', id, null, rows[0])
     res.status(201).json({ success: true, resource: formatResource(rows[0]) })
   } catch (error) {
-    console.error('创建资源失败:', error)
+    logRouteError({ req, error: error, action: '创建资源失败' })
     res.status(500).json({ success: false, message: '创建资源失败' })
   }
 })
@@ -5072,7 +5203,7 @@ app.patch('/api/admin/resources/:id', adminAuthMiddleware, requirePermission('re
     await auditLog(req, 'resource.update', 'resource', req.params.id, beforeRows[0], afterRows[0])
     res.json({ success: true, resource: formatResource(afterRows[0]) })
   } catch (error) {
-    console.error('更新资源失败:', error)
+    logRouteError({ req, error: error, action: '更新资源失败' })
     res.status(500).json({ success: false, message: '更新资源失败' })
   }
 })
@@ -5087,7 +5218,7 @@ app.delete('/api/admin/resources/:id', adminAuthMiddleware, requirePermission('r
     await auditLog(req, 'resource.delete', 'resource', req.params.id, rows[0], null)
     res.json({ success: true })
   } catch (error) {
-    console.error('删除资源失败:', error)
+    logRouteError({ req, error: error, action: '删除资源失败' })
     res.status(500).json({ success: false, message: '删除资源失败' })
   }
 })
@@ -5106,7 +5237,7 @@ app.get('/api/admin/tts/tasks', adminAuthMiddleware, requirePermission('tts:mana
     const [countRows] = await pool.execute(`SELECT COUNT(*) AS total FROM tts_tasks ${where}`, params)
     res.json({ success: true, data: rows.map(formatTtsTask), pagination: { page, pageSize, total: countRows[0].total } })
   } catch (error) {
-    console.error('后台获取 TTS 任务失败:', error)
+    logRouteError({ req, error: error, action: '后台获取 TTS 任务失败' })
     res.status(500).json({ success: false, message: '后台获取 TTS 任务失败' })
   }
 })
@@ -5131,7 +5262,7 @@ app.patch('/api/admin/tts/tasks/:id', adminAuthMiddleware, requirePermission('tt
     await auditLog(req, 'tts.task.update', 'tts_task', req.params.id, beforeRows[0], afterRows[0])
     res.json({ success: true, task: formatTtsTask(afterRows[0]) })
   } catch (error) {
-    console.error('更新 TTS 任务失败:', error)
+    logRouteError({ req, error: error, action: '更新 TTS 任务失败' })
     res.status(500).json({ success: false, message: '更新 TTS 任务失败' })
   }
 })
@@ -5143,18 +5274,18 @@ app.post('/api/admin/internal/users/:id/status', hAdminInternalMiddleware, async
       return res.status(400).json({ success: false, message: 'is_active 必须是布尔值' })
     }
 
-    const [users] = await pool.execute('SELECT * FROM users WHERE id = ?', [req.params.id])
+    const [users] = await pool.execute(`SELECT ${SAFE_USER_COLUMNS_NO_HASH} FROM users WHERE id = ?`, [req.params.id])
     if (users.length === 0) {
       return res.status(404).json({ success: false, message: '用户不存在' })
     }
 
     await pool.execute('UPDATE users SET is_active = ? WHERE id = ?', [is_active, req.params.id])
-    const [updated] = await pool.execute('SELECT * FROM users WHERE id = ?', [req.params.id])
+    const [updated] = await pool.execute(`SELECT ${SAFE_USER_COLUMNS_NO_HASH} FROM users WHERE id = ?`, [req.params.id])
     await auditLog(req, 'hadmin.user.update_status', 'user', req.params.id, formatUser(users[0]), { ...formatUser(updated[0]), reason })
 
     res.json({ success: true, user: formatUser(updated[0]) })
   } catch (error) {
-    console.error('hAdmin 更新用户状态失败:', error)
+    logRouteError({ req, error: error, action: 'hAdmin 更新用户状态失败' })
     res.status(500).json({ success: false, message: 'hAdmin 更新用户状态失败' })
   }
 })
@@ -5182,7 +5313,7 @@ app.post('/api/admin/internal/ai-usage', hAdminInternalMiddleware, async (req, r
     await auditLog(req, 'hadmin.ai_usage.create', 'ai_usage_log', id, null, usage)
     res.status(201).json({ success: true, id })
   } catch (error) {
-    console.error('hAdmin 写入 AI 用量失败:', error)
+    logRouteError({ req, error: error, action: 'hAdmin 写入 AI 用量失败' })
     res.status(500).json({ success: false, message: 'hAdmin 写入 AI 用量失败' })
   }
 })
@@ -5203,7 +5334,7 @@ app.post('/api/admin/internal/community/posts/:id/status', hAdminInternalMiddlew
     await auditLog(req, 'hadmin.community.post.status', 'community_post', req.params.id, beforeRows[0], { ...afterRows[0], reason })
     res.json({ success: true, post: formatCommunityPost(afterRows[0]) })
   } catch (error) {
-    console.error('hAdmin 审核帖子失败:', error)
+    logRouteError({ req, error: error, action: 'hAdmin 审核帖子失败' })
     res.status(500).json({ success: false, message: 'hAdmin 审核帖子失败' })
   }
 })
@@ -5228,7 +5359,7 @@ app.post('/api/admin/internal/tts/tasks/:id', hAdminInternalMiddleware, async (r
     await auditLog(req, 'hadmin.tts.task.update', 'tts_task', req.params.id, beforeRows[0], afterRows[0])
     res.json({ success: true, task: formatTtsTask(afterRows[0]) })
   } catch (error) {
-    console.error('hAdmin 更新 TTS 任务失败:', error)
+    logRouteError({ req, error: error, action: 'hAdmin 更新 TTS 任务失败' })
     res.status(500).json({ success: false, message: 'hAdmin 更新 TTS 任务失败' })
   }
 })
@@ -5529,7 +5660,7 @@ app.get('/api/admin/metrics', adminAuthMiddleware, requirePermission('audit:read
       alertEvents24h: alertRows
     })
   } catch (error) {
-    console.error('获取运行指标失败:', error)
+    logRouteError({ req, error: error, action: '获取运行指标失败' })
     res.status(500).json({ success: false, message: '获取运行指标失败' })
   }
 })
@@ -5538,7 +5669,7 @@ app.get('/api/admin/runtime-logs', adminAuthMiddleware, requirePermission('audit
   try {
     res.json(await buildRuntimeLogPayload(req.query))
   } catch (error) {
-    console.error('读取运行日志失败:', error)
+    logRouteError({ req, error: error, action: '读取运行日志失败' })
     res.status(500).json({ success: false, message: '读取运行日志失败' })
   }
 })
@@ -5559,7 +5690,7 @@ app.get('/api/admin/alerts', adminAuthMiddleware, requirePermission('audit:read'
     const [countRows] = await pool.query(`SELECT COUNT(*) AS total FROM alert_events ${where}`, params)
     res.json({ success: true, data: rows, pagination: { page, pageSize, total: countRows[0].total } })
   } catch (error) {
-    console.error('获取告警事件失败:', error)
+    logRouteError({ req, error: error, action: '获取告警事件失败' })
     res.status(500).json({ success: false, message: '获取告警事件失败' })
   }
 })
@@ -5576,7 +5707,7 @@ app.patch('/api/admin/alerts/:id/handled', adminAuthMiddleware, requirePermissio
     await auditLog(req, 'alert.mark_handled', 'alert_event', req.params.id, beforeRows[0], afterRows[0])
     res.json({ success: true, alert: afterRows[0] })
   } catch (error) {
-    console.error('更新告警状态失败:', error)
+    logRouteError({ req, error: error, action: '更新告警状态失败' })
     res.status(500).json({ success: false, message: '更新告警状态失败' })
   }
 })
@@ -5585,11 +5716,49 @@ app.get('/api/admin/internal/metrics', hAdminInternalMiddleware, async (req, res
   res.json(buildMetricsPayload())
 })
 
+// ── Global error handler ─────────────────────────────────────
+app.use((err, req, res, _next) => {
+  logRouteError({ req, error: err, action: 'unhandled_route_error', extra: { url: req.originalUrl, method: req.method } })
+  if (!res.headersSent) {
+    res.status(500).json({ success: false, message: '服务器内部错误' })
+  }
+})
+
 const PORT = process.env.PORT || 8000
+
+// ── Process-level exception handling ─────────────────────────
+process.on('uncaughtException', (error) => {
+  console.error(JSON.stringify({ level: 'fatal', action: 'uncaughtException', error: error.message, stack: error.stack?.split('\n').slice(0, 6).join(' | ') }))
+  process.exit(1)
+})
+
+process.on('unhandledRejection', (reason) => {
+  const err = reason instanceof Error ? reason : new Error(String(reason))
+  console.error(JSON.stringify({ level: 'fatal', action: 'unhandledRejection', error: err.message, stack: err.stack?.split('\n').slice(0, 6).join(' | ') }))
+})
+
+// ── Graceful shutdown ────────────────────────────────────────
+let server = null
+
+function gracefulShutdown(signal) {
+  console.log(JSON.stringify({ level: 'info', action: 'shutdown', signal }))
+  if (server) {
+    server.close(() => {
+      pool.end().catch(() => {}).finally(() => process.exit(0))
+    })
+    // Force exit after 10s if close hangs
+    setTimeout(() => process.exit(1), 10_000).unref()
+  } else {
+    process.exit(0)
+  }
+}
+
+process.on('SIGTERM', () => gracefulShutdown('SIGTERM'))
+process.on('SIGINT', () => gracefulShutdown('SIGINT'))
 
 ensureAdminTables()
   .then(() => {
-    app.listen(PORT, () => {
+    server = app.listen(PORT, () => {
       console.log(`hAdmin 静态后台入口: http://localhost:${PORT}/hadmin/login.html`)
       console.log(`前台业务后端运行在 http://localhost:${PORT}`)
       console.log('JWT 用户认证已就绪')
@@ -5598,6 +5767,6 @@ ensureAdminTables()
     })
   })
   .catch(error => {
-    console.error('初始化管理端表结构失败:', error)
+    logRouteError({ req, error: error, action: '初始化管理端表结构失败' })
     process.exit(1)
   })

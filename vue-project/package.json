@@ -22,20 +22,16 @@
     "type-check": "vue-tsc --noEmit"
   },
   "dependencies": {
-    "@supabase/supabase-js": "^2.98.0",
+    "axios": "^1.6.0",
+    "vue": "^3.4.0",
+    "fuse.js": "^7.1.0",
+    "three": "^0.182.0",
+    "pinia": "^2.1.0",
+    "dompurify": "^3.4.5",
     "@types/dompurify": "^3.0.5",
     "@types/three": "^0.182.0",
-    "axios": "^1.6.0",
-    "bcryptjs": "^3.0.3",
-    "daodejing-2.0-workspace": "file:..",
-    "dompurify": "^3.4.5",
-    "fuse.js": "^7.1.0",
-    "marked": "^17.0.1",
-    "mysql2": "^3.18.2",
-    "pinia": "^2.1.0",
-    "three": "^0.182.0",
-    "vue": "^3.4.0",
-    "vue-router": "^4.2.0"
+    "vue-router": "^4.2.0",
+    "marked": "^17.0.1"
   },
   "devDependencies": {
     "@lhci/cli": "^0.14.0",
